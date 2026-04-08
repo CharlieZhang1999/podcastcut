@@ -1027,7 +1027,6 @@ __SPEAKER_STYLES__
   .s-speaker { width: 44px; font-size: 11px; }
   .s-time { width: 50px; }
   .s-idx { width: 32px; }
-  .s-check { display: none; }
 }
 </style>
 </head>
@@ -1143,6 +1142,10 @@ __SPEAKER_STYLES__
       <button class="export-btn" onclick="exportFeedback()" style="background:#2563eb;font-size:11px;padding:4px 10px;">&#128270; 导出AI反馈</button>
       <span class="info-tip">i<span class="info-text">导出对 AI 标记的反馈，用于改进准确度</span></span>
     </div>
+    <div style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;">
+      <button class="export-btn" onclick="exportModifications()" style="background:#8b5cf6;font-size:11px;padding:4px 10px;">&#9881; 导出修改</button>
+      <span class="info-tip">i<span class="info-text">导出本次所有修改（添加/删除/禁用等），用于备份或共享审查结果</span></span>
+    </div>
   </div>
 </div>
 
@@ -1193,6 +1196,30 @@ let currentTypeFilter = 'all';
 let searchQuery = '';
 let highlightedIdx = -1;
 
+// ===== HELPER: Calculate time range from deleteText =====
+function calculateTimeRangeFromDeleteText(s, deleteText) {
+  if (!deleteText || !s.words || s.words.length === 0) return { ds: undefined, de: undefined };
+
+  const wordTexts = s.words.map(w => w.t);
+  const fullText = wordTexts.join('');
+  const pos = fullText.indexOf(deleteText);
+  if (pos < 0) return { ds: undefined, de: undefined };
+
+  let charCount = 0, startW = null, endW = null;
+  const delEnd = pos + deleteText.length;
+  for (let i = 0; i < wordTexts.length; i++) {
+    const wEnd = charCount + wordTexts[i].length;
+    if (startW === null && wEnd > pos) startW = i;
+    if (wEnd >= delEnd) { endW = i; break; }
+    charCount = wEnd;
+  }
+
+  if (startW !== null && endW !== null && startW < s.words.length && endW < s.words.length) {
+    return { ds: s.words[startW].s, de: s.words[endW].e };
+  }
+  return { ds: undefined, de: undefined };
+}
+
 // ===== UNIFIED SEGMENT MODEL =====
 // Every deletion is a segment with: id, sentenceIdx, start, end, source, type, scope, enabled
 const segments = [];
@@ -1222,11 +1249,30 @@ sentencesData.forEach(s => {
   // Fine edits (primary)
   if (s.fineEdit) {
     const fe = s.fineEdit;
+    let startTime = s.startTime, endTime = s.endTime;
+
+    if (!fe.wholeSentence) {
+      if (fe.ds !== undefined && fe.de !== undefined) {
+        startTime = fe.ds;
+        endTime = fe.de;
+      } else if (fe.deleteText) {
+        // Fallback: calculate from deleteText
+        const { ds, de } = calculateTimeRangeFromDeleteText(s, fe.deleteText);
+        if (ds !== undefined && de !== undefined) {
+          startTime = ds;
+          endTime = de;
+        } else {
+          // Last resort: use sentence boundaries (whole sentence)
+          // This ensures playback continues rather than breaking
+        }
+      }
+    }
+
     const seg = {
       id: 'fe-' + fe.idx,
       sentenceIdx: s.idx,
-      start: fe.wholeSentence ? s.startTime : fe.ds,
-      end: fe.wholeSentence ? s.endTime : fe.de,
+      start: startTime,
+      end: endTime,
       source: '5b',
       type: fe.type,
       scope: fe.wholeSentence ? 'whole' : 'partial',
@@ -1246,11 +1292,19 @@ sentencesData.forEach(s => {
   // Extra fine edits
   if (s.extraFineEdits) {
     s.extraFineEdits.forEach(ef => {
+      let startTime = ef.ds, endTime = ef.de;
+      if ((startTime === undefined || endTime === undefined) && ef.deleteText) {
+        const { ds, de } = calculateTimeRangeFromDeleteText(s, ef.deleteText);
+        if (ds !== undefined && de !== undefined) {
+          startTime = ds;
+          endTime = de;
+        }
+      }
       const seg = {
         id: 'fe-' + ef.idx,
         sentenceIdx: s.idx,
-        start: ef.ds,
-        end: ef.de,
+        start: startTime,
+        end: endTime,
         source: '5b',
         type: ef.type,
         scope: 'partial',
@@ -1761,7 +1815,10 @@ function toggleDeletion(idx) {
       syncLegacySets();
       updateRowVisual(idx);
       const sent = sentencesData.find(s => s.idx === idx);
-      if (sent) rebuildRowText(sent);
+      if (sent) {
+        rebuildRowText(sent);
+        rebuildRowWithManualEdits(idx);
+      }
       updateStats();
       autoSave();
       const _tdAudio2 = document.getElementById('audio-original');
@@ -1828,7 +1885,10 @@ function toggleDeletion(idx) {
   syncLegacySets();
   updateRowVisual(idx);
   const sent = sentencesData.find(s => s.idx === idx);
-  if (sent) rebuildRowText(sent);
+  if (sent) {
+    rebuildRowText(sent);
+    rebuildRowWithManualEdits(idx);
+  }
   updateStats();
   autoSave();
 
@@ -2090,6 +2150,7 @@ function restoreState() {
     let changed = false;
 
     // V4: Restore segment overrides
+    // V4: Restore segment overrides
     if (state.segmentOverrides && state.segmentOverrides.length > 0) {
       state.segmentOverrides.forEach(ov => {
         const seg = segmentById[ov.id];
@@ -2098,12 +2159,15 @@ function restoreState() {
           changed = true;
         }
       });
-      syncLegacySets();
-    } else {
-      // V2/V3 legacy: restore from Sets
-      if (state.userAdded && state.userAdded.length > 0) {
-        state.userAdded.forEach(idx => {
-          if (!aiDeletedSet.has(idx)) {
+    }
+
+    // V2/V3 legacy: restore from Sets (also for V4 fallback if userAdded exists)
+    if (state.userAdded && state.userAdded.length > 0) {
+      state.userAdded.forEach(idx => {
+        if (!aiDeletedSet.has(idx)) {
+          // Check if segment already exists
+          const existingSeg = (segmentsBySentence[idx] || []).find(s => s.scope === 'whole');
+          if (!existingSeg) {
             // Add a user-created whole-sentence segment
             const s = sentencesData.find(s => s.idx === idx);
             if (s) {
@@ -2125,29 +2189,30 @@ function restoreState() {
               changed = true;
             }
           }
-        });
-      }
-      if (state.userRemoved && state.userRemoved.length > 0) {
-        state.userRemoved.forEach(idx => {
-          const segs = segmentsBySentence[idx] || [];
-          segs.forEach(seg => { seg.enabled = false; });
-          changed = true;
-        });
-      }
-
-      // Legacy fine edit toggles
-      if (state.fineEditsDisabled && state.fineEditsDisabled.length > 0 && state.ts >= _GEN_TS) {
-        state.fineEditsDisabled.forEach(feIdx => {
-          const seg = segments.find(s => s.feIdx === feIdx);
-          if (seg) {
-            seg.enabled = false;
-            changed = true;
-          }
-        });
-      }
-
-      if (changed) syncLegacySets();
+        }
+      });
     }
+
+    if (state.userRemoved && state.userRemoved.length > 0) {
+      state.userRemoved.forEach(idx => {
+        const segs = segmentsBySentence[idx] || [];
+        segs.forEach(seg => { seg.enabled = false; });
+        changed = true;
+      });
+    }
+
+    // Fine edit toggles
+    if (state.fineEditsDisabled && state.fineEditsDisabled.length > 0 && state.ts >= _GEN_TS) {
+      state.fineEditsDisabled.forEach(feIdx => {
+        const seg = segments.find(s => s.feIdx === feIdx);
+        if (seg) {
+          seg.enabled = false;
+          changed = true;
+        }
+      });
+    }
+
+    if (changed) syncLegacySets();
 
     // Restore manual edits (all versions)
     if (state.manualEdits && state.manualEdits.length > 0) {
@@ -2459,7 +2524,10 @@ function undo() {
     affectedSentences.forEach(idx => {
       updateRowVisual(idx);
       const sent = sentencesData.find(s => s.idx === idx);
-      if (sent) rebuildRowText(sent);
+      if (sent) {
+        rebuildRowText(sent);
+        rebuildRowWithManualEdits(idx);
+      }
     });
   } else if (action.type === 'deletion') {
     // Legacy: sentence toggle (keep for backward compat with old undo entries)
@@ -2962,13 +3030,10 @@ function highlightRow(idx) {
   const sel = window.getSelection();
   if (sel && !sel.isCollapsed) return;
 
-  // If row is deleted, click to restore it
-  if (currentDeletedSet.has(idx)) {
-    toggleDeletion(idx);
-    return;
-  }
+  // Toggle deletion on click
+  toggleDeletion(idx);
 
-  // Remove previous highlight
+  // Highlight the row
   if (highlightedIdx >= 0) {
     const prev = document.getElementById('row-' + highlightedIdx);
     if (prev) prev.classList.remove('highlight');
@@ -3455,12 +3520,32 @@ function togglePlay(which) {
       if (needSeek) {
         audio.addEventListener('seeked', function onReady() {
           audio.removeEventListener('seeked', onReady);
-          audio.play();
-          scheduleNextSkip();
+          const playPromise = audio.play();
+          if (playPromise !== undefined) {
+            playPromise.then(() => {
+              scheduleNextSkip();
+            }).catch(err => {
+              console.error('[cut-mode-seek] play failed:', err);
+              btn.classList.remove('playing');
+              btn.innerHTML = '&#9654;';
+            });
+          } else {
+            scheduleNextSkip();
+          }
         }, { once: true });
       } else {
-        audio.play();
-        scheduleNextSkip();
+        const playPromise = audio.play();
+        if (playPromise !== undefined) {
+          playPromise.then(() => {
+            scheduleNextSkip();
+          }).catch(err => {
+            console.error('[cut-mode] play failed:', err);
+            btn.classList.remove('playing');
+            btn.innerHTML = '&#9654;';
+          });
+        } else {
+          scheduleNextSkip();
+        }
       }
       btn.classList.add('playing');
       btn.innerHTML = '&#10074;&#10074;';
@@ -3478,9 +3563,18 @@ function togglePlay(which) {
     if (_skipScheduled) { clearTimeout(_skipScheduled); _skipScheduled = null; }
     cutMode = false;
     if (audio.paused) {
-      audio.play();
-      btn.classList.add('playing');
-      btn.innerHTML = '&#10074;&#10074;';
+      const playPromise = audio.play();
+      if (playPromise !== undefined) {
+        playPromise.then(() => {
+          btn.classList.add('playing');
+          btn.innerHTML = '&#10074;&#10074;';
+        }).catch(err => {
+          console.error('[original-mode] play failed:', err);
+        });
+      } else {
+        btn.classList.add('playing');
+        btn.innerHTML = '&#10074;&#10074;';
+      }
     } else {
       audio.pause();
       btn.classList.remove('playing');
@@ -3563,7 +3657,14 @@ function skipIfNeeded() {
               setTimeout(() => { audio.volume = savedVol * 0.7; }, 25);
               setTimeout(() => { audio.volume = savedVol; }, 50);
             }, 40);
-            if (cutMode && audio.paused) audio.play();
+            if (cutMode && audio.paused) {
+              const playPromise = audio.play();
+              if (playPromise !== undefined) {
+                playPromise.catch(err => {
+                  console.error('[skipIfNeeded-resume] play failed:', err);
+                });
+              }
+            }
             scheduleNextSkip();
           };
           audio.addEventListener('seeked', resume, { once: true });

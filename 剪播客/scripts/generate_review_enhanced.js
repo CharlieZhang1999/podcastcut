@@ -40,7 +40,7 @@ const title = args.title || '播客审查稿 (可编辑)';
 
 // ===== 模板路径 =====
 const scriptDir = path.dirname(process.argv[1] || __filename);
-const templateFile = path.resolve(scriptDir, '../templates/review_enhanced.html');
+const templateFile = path.resolve(scriptDir, '../templates/review_enhanced_v2.html');
 
 // ===== 检查文件 =====
 function check(f, name) {
@@ -113,7 +113,8 @@ for (let i = 0; i < sentences.length; i++) {
   const parts = sentences[i].split('|');
   if (parts.length < 4) continue;
 
-  const idx = parseInt(parts[0]);
+  const idx = parseInt(parts[0]);  // 1-indexed sentence ID from sentences.txt first column
+  const sentenceIdx = i;            // 0-indexed position (matches fine_analysis.json sentenceIdx)
   const [startWordIdx, endWordIdx] = parts[1].split('-').map(Number);
   const speaker = parts[2];
   const text = parts[3];
@@ -159,7 +160,11 @@ for (let i = 0; i < sentences.length; i++) {
   }
 
   // 精剪编辑（支持每句多个编辑）
-  const feList = fineEditMap[idx] || [];
+  // Use sentenceIdx (0-indexed) to match fine_analysis.json, not idx (1-indexed)
+  const feList = fineEditMap[sentenceIdx] || [];
+
+  // Debug 统计
+  let debugStats = { withDsde: 0, withDeleteStart: 0, textMatched: 0, textFailed: 0, total: feList.length };
 
   // 辅助函数：构建单个 fineEdit entry
   function buildFeEntry(fe) {
@@ -179,10 +184,12 @@ for (let i = 0; i < sentences.length; i++) {
     if (fe.ds !== undefined && fe.de !== undefined) {
       feEntry.ds = Math.round(fe.ds * 100) / 100;
       feEntry.de = Math.round(fe.de * 100) / 100;
+      debugStats.withDsde++;
     } else if (fe.deleteStart !== undefined && fe.deleteEnd !== undefined) {
       // silence 编辑用 deleteStart/deleteEnd 字段名
       feEntry.ds = Math.round(fe.deleteStart * 100) / 100;
       feEntry.de = Math.round(fe.deleteEnd * 100) / 100;
+      debugStats.withDeleteStart++;
     } else if (fe.deleteText && wordsArr.length > 0) {
       // Fallback: 文本匹配
       const wordTexts = wordsArr.map(w => w.t);
@@ -199,6 +206,14 @@ for (let i = 0; i < sentences.length; i++) {
         if (delStartWord !== null && delEndWord !== null) {
           feEntry.ds = wordsArr[delStartWord].s;
           feEntry.de = wordsArr[delEndWord].e;
+          debugStats.textMatched++;
+        }
+      } else {
+        // Text not found - log for debugging
+        debugStats.textFailed++;
+        if (debugStats.textFailed <= 5) {
+          console.log(`  ⚠️ S${idx} fe#${fe._idx} 文本不匹配: "${fe.deleteText}" 不在 "${fullText}"`);
+          console.log(`     wordsArr(${wordsArr.length}): [${wordTexts.join(',').substring(0, 80)}...]`);
         }
       }
     }
@@ -249,6 +264,11 @@ for (let i = 0; i < sentences.length; i++) {
     // 额外的文本编辑（如果同一句有多个 stutter）
     if (textEdits.length > 1) {
       entry.extraFineEdits = textEdits.slice(1).map(buildFeEntry);
+    }
+
+    // Log debug stats for sentences with fine edits
+    if (debugStats.total > 0) {
+      console.log(`  S${idx}: ${debugStats.withDsde}/${debugStats.total} with ds/de, ${debugStats.withDeleteStart} with deleteStart, ${debugStats.textMatched} text-matched, ${debugStats.textFailed} text-failed`);
     }
   }
 

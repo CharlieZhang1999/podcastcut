@@ -769,6 +769,20 @@ if (fillerRefineCount > 0) {
   console.log(`🔍 标记 ${fillerRefineCount} 个 filler/stutter 紧密边界需 onset detection 精修`);
 }
 
+// ── 清理 deleteText 中的标点符号 ──
+// 移除 deleteText 中的所有中文/英文标点，只保留文字
+// 这样 fine_analysis.json 与当前的 subtitles_words.json 就能同步
+const puncRegex = /[，。！？、：；""''（）""''…·、，。？！；：'\"()]/g;
+for (const edit of merged) {
+  if (edit.deleteText) {
+    const original = edit.deleteText;
+    edit.deleteText = edit.deleteText.replace(puncRegex, '').trim();
+    if (original !== edit.deleteText) {
+      console.log(`   🧹 清理 S${edit.sentenceIdx}: "${original}" → "${edit.deleteText}"`);
+    }
+  }
+}
+
 const result = {
   edits: merged,
   summary: {
